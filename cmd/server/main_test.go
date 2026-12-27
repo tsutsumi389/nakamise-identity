@@ -461,3 +461,25 @@ func TestLoginPrompt(t *testing.T) {
 		}
 	}
 }
+
+// メールアドレスと名前は、他のサービスにだけ返す。
+func TestContact(t *testing.T) {
+	e := start(t)
+	id := e.mustLogin("shop", user{sub: "z1", email: "hanako@example.com"}).GetViewer().GetAccountId()
+	get := func(p authn.Principal, id string) (*connect.Response[identityv1.GetContactResponse], error) {
+		return identityv1connect.NewContactServiceClient(http.DefaultClient, e.url, testkit.As(p)).
+			GetContact(t.Context(), connect.NewRequest(&identityv1.GetContactRequest{AccountId: id}))
+	}
+	service := authn.Principal{Subject: "notification", Kind: authn.KindService}
+	if r, err := get(service, id); err != nil || r.Msg.GetEmail() != "hanako@example.com" || r.Msg.GetName() == "" {
+		t.Fatalf("got %v %v", r, err)
+	}
+	_, err := get(service, "00000000-0000-0000-0000-000000000000")
+	wantCode(t, "いない人", err, connect.CodeNotFound)
+	for _, p := range []authn.Principal{
+		{Subject: id, Kind: authn.KindMember}, {Subject: "s", Kind: authn.KindSeller, ShopIDs: []string{"a"}}, {Subject: "a", Kind: authn.KindStaff, Roles: []string{"admin"}},
+	} {
+		_, err := get(p, id)
+		wantCode(t, string(p.Kind), err, connect.CodePermissionDenied)
+	}
+}

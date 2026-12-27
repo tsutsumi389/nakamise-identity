@@ -60,6 +60,24 @@ func (q *Queries) DeleteStaff(ctx context.Context, id string) error {
 	return err
 }
 
+const getAccount = `-- name: GetAccount :one
+SELECT id, subject, email, name, created_at, last_login_at FROM accounts WHERE id = $1
+`
+
+func (q *Queries) GetAccount(ctx context.Context, id string) (Account, error) {
+	row := q.db.QueryRow(ctx, getAccount, id)
+	var i Account
+	err := row.Scan(
+		&i.ID,
+		&i.Subject,
+		&i.Email,
+		&i.Name,
+		&i.CreatedAt,
+		&i.LastLoginAt,
+	)
+	return i, err
+}
+
 const getSession = `-- name: GetSession :one
 SELECT sessions.token_hash, sessions.account_id, sessions.client_id, sessions.created_at, sessions.last_used_at, sessions.idle_until, sessions.expires_at, accounts.id, accounts.subject, accounts.email, accounts.name, accounts.created_at, accounts.last_login_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id
 WHERE token_hash = $1 AND client_id = $2 AND idle_until > now() AND expires_at > now()

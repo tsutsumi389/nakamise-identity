@@ -64,6 +64,9 @@ func setup(a *app.App) error {
 	a.Server.Handle(func(opts ...connect.HandlerOption) (string, http.Handler) {
 		return identityv1connect.NewStaffServiceHandler(&account.Staff{DB: a.DB}, opts...)
 	})
+	a.Server.Handle(func(opts ...connect.HandlerOption) (string, http.Handler) {
+		return identityv1connect.NewContactServiceHandler(&account.Contact{DB: a.DB}, opts...)
+	})
 	a.Server.HandleOpen("GET /token", clients.Authenticate(http.HandlerFunc(h.ServiceToken)).ServeHTTP)
 	a.Server.HandleOpen("GET /jwks", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -63,3 +63,6 @@ DELETE FROM staff WHERE id = $1;
 -- 運営スタッフが1人もいないときだけ加える。
 -- name: InsertFirstStaff :execrows
 INSERT INTO staff (id, email, roles) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT FROM staff);
+
+-- name: GetAccount :one
+SELECT * FROM accounts WHERE id = $1;

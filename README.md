@@ -28,6 +28,7 @@
 |---|---|---|
 | `LoginService` | 画面のサーバー | `CLIENTS` の名前と秘密の値（Basic 認証） |
 | `StaffService` | 運営の画面 | 役割 `admin` のトークン |
+| `ContactService` | 他のサービス | サービスのトークン。知らせを送る先のメールアドレスと名前を返す |
 | `GET /token` | 他のサービス | `CLIENTS` の名前と秘密の値（Basic 認証） |
 | `GET /jwks` | 全サービス | なし。トークンを確かめる公開鍵 |
 
