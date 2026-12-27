@@ -1,0 +1,70 @@
+# nakamise-identity
+
+会員、出店者、運営スタッフのログインと権限を扱います。
+
+パスワード、パスキー、メールの確認は [ZITADEL](https://zitadel.com/) に任せます。このサービスは、ログインした人が nakamise で何をできるかを決め、APIを呼ぶためのトークンを出します。
+
+```
+ブラウザー → 画面のサーバー → identity → ZITADEL
+                   └ 5分で切れるトークンで → 各サービス
+```
+
+- 画面によって、ログインした人の種類が決まります。同じ人でも、購入画面では会員、出店者の画面では出店者です。
+- 出店者が扱える店舗は、seller の `ShopApproved` を受けて加えます。
+- 運営スタッフは、登録したメールアドレスの人だけがログインできます。役割は `admin`、`shop_reviewer`、`product_reviewer` です。
+- 店舗や役割の変更、ログアウトは、遅くとも5分で全サービスに行き渡ります。
+
+ログインが切れるまでの時間:
+
+| 画面 | 使わないとき | 最長 |
+|---|---|---|
+| 購入画面 | 30日 | 180日 |
+| 出店者の画面 | 12時間 | 7日 |
+| 運営の画面 | 2時間 | 12時間 |
+
+## 入口
+
+| 入口 | 使う相手 | 確かめ方 |
+|---|---|---|
+| `LoginService` | 画面のサーバー | `CLIENTS` の名前と秘密の値（Basic 認証） |
+| `StaffService` | 運営の画面 | 役割 `admin` のトークン |
+| `GET /token` | 他のサービス | `CLIENTS` の名前と秘密の値（Basic 認証） |
+| `GET /jwks` | 全サービス | なし。トークンを確かめる公開鍵 |
+
+## 開発
+
+```sh
+export TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+make check     # 形式、静的検査、テスト
+make generate  # db/ を変えたあと
+```
+
+## 起動に必要な環境変数
+
+共通の `DATABASE_URL`、`NATS_URL`、`AUTH_ISSUER`、`AUTH_JWKS_URL`、`AUTH_AUDIENCE` に加えて、次を使います。
+
+| 名前 | 内容 |
+|---|---|
+| `CLIENTS` | 画面とサービスの一覧。`[{"name","secret","kind","url"}]` の JSON。`kind` は `member`、`seller`、`staff`、`service` |
+| `OIDC_ISSUER` | ブラウザーから見える ZITADEL のURL |
+| `OIDC_DIAL_ADDRESS` | ZITADEL へ別の場所でつなぐときだけ。例: `zitadel:8080` |
+| `OIDC_CREDENTIALS_FILE` | `setup` が書いた `oidc.json` |
+| `SIGNING_KEYS_FILE` | `setup` が書いた `signing-keys.json` |
+| `FIRST_ADMIN_EMAIL` | 運営スタッフが1人もいないときに、管理者にする人 |
+
+同じイメージの `/setup` が、ZITADEL への登録、ログイン画面の見た目と日本語の文、上の2つのファイルの用意をします。先に1回動かします。何度動かしても構いません。
+手元での起動は [nakamise-platform](https://github.com/tsutsumi389/nakamise-platform) を使います。
+
+## 決まり
+
+- ログインを続けるための値は、ハッシュだけを保存します。
+- メールアドレスと名前は、イベントと操作の記録に入れません。
+- トークンに個人情報を入れません。
+- `db/migrations` の適用済みのファイルは変えず、新しい番号で足します。
+
+## まだないもの
+
+- 店舗のスタッフの招待と、店長、受注担当、商品担当の役割。いまは持ち主だけが店舗を扱えます。
+- 運営スタッフの二段階認証の必須化。販売を始める前に入れます。
+
+`cmd/setup/branding/login.ja.json` は ZITADEL のログイン画面の訳です（MIT License、同じ場所の `LICENSE.zitadel-login`）。

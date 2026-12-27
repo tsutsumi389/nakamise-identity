@@ -1,0 +1,348 @@
+// setup は、ZITADEL に nakamise の設定を入れ、identity が使うファイルを STATE_DIR に書く。何度実行してもよい。
+//
+//   - プロジェクトとアプリの登録。CLIENTS の画面を、ログインの後に戻ってよい場所にする
+//   - ログイン画面の色、ロゴ、日本語の文
+//   - oidc.json（アプリの名前と秘密の値）と signing-keys.json（トークンの署名の鍵）。すでにあれば変えない
+//
+// 使う環境変数: OIDC_ISSUER、OIDC_DIAL_ADDRESS（なくてもよい）、ZITADEL_TOKEN_FILE、CLIENTS、STATE_DIR。
+package main
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tsutsumi389/nakamise-service-kit/config"
+
+	"github.com/tsutsumi389/nakamise-identity/internal/account"
+	"github.com/tsutsumi389/nakamise-identity/internal/login"
+	"github.com/tsutsumi389/nakamise-identity/internal/token"
+)
+
+const (
+	name      = "nakamise"
+	waitLimit = 3 * time.Minute
+)
+
+// ZITADEL のログイン画面の日本語訳。サーバー側にないため、画面のソースから写した（MIT、LICENSE.zitadel-login）。
+//
+//go:embed branding/login.ja.json
+var japanese []byte
+
+//go:embed branding/logo.svg
+var logo []byte
+
+// 元の訳から変えるところ。
+var wording = map[string]string{
+	"common.title":                           "nakamise にログイン",
+	"loginname.title":                        "ログイン",
+	"loginname.description":                  "メールアドレスを入力してください。",
+	"loginname.register":                     "アカウントを作る",
+	"loginname.labels.loginname":             "メールアドレス",
+	"loginname.labels.username":              "メールアドレス",
+	"loginname.labels.usernameOrPhoneNumber": "メールアドレス",
+	"loginname.labels.usernameOrEmail":       "メールアドレス",
+	"register.title":                         "アカウントを作る",
+	"register.description":                   "nakamise で使うアカウントを作ります。",
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+	defer cancel()
+	if err := run(ctx); err != nil {
+		log.Fatal("ログイン基盤の設定に失敗しました: ", err)
+	}
+	log.Print("ログイン基盤の設定が終わりました")
+}
+
+func run(ctx context.Context) error {
+	env := map[string]string{}
+	for _, key := range []string{"OIDC_ISSUER", "ZITADEL_TOKEN_FILE", "CLIENTS", "STATE_DIR"} {
+		v, err := config.Require(key)
+		if err != nil {
+			return err
+		}
+		env[key] = v
+	}
+	clients, err := account.ParseClients(env["CLIENTS"])
+	if err != nil {
+		return err
+	}
+	if err := writeOnce(filepath.Join(env["STATE_DIR"], "signing-keys.json"), token.NewKeys); err != nil {
+		return err
+	}
+	pat, err := os.ReadFile(env["ZITADEL_TOKEN_FILE"])
+	if err != nil {
+		return err
+	}
+	provider, err := login.NewProvider(login.Config{Issuer: env["OIDC_ISSUER"], DialAddress: config.Get("OIDC_DIAL_ADDRESS", "")})
+	if err != nil {
+		return err
+	}
+	z := &zitadel{url: env["OIDC_ISSUER"], token: strings.TrimSpace(string(pat)), http: provider.HTTPClient()}
+	if err := z.registerApp(ctx, clients, filepath.Join(env["STATE_DIR"], "oidc.json")); err != nil {
+		return fmt.Errorf("アプリの登録: %w", err)
+	}
+	if err := z.translate(ctx); err != nil {
+		return fmt.Errorf("画面の文: %w", err)
+	}
+	if err := z.brand(ctx); err != nil {
+		return fmt.Errorf("画面の見た目: %w", err)
+	}
+	return nil
+}
+
+// writeOnce は、ファイルがないときだけ作る。途中で止まっても、書きかけを残さない。
+func writeOnce(path string, make func() ([]byte, error)) error {
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	b, err := make()
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".tmp", b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+type zitadel struct {
+	url, token string
+	http       *http.Client
+}
+
+type apiError struct {
+	status  int
+	message string
+}
+
+func (e *apiError) Error() string { return fmt.Sprintf("%d %s", e.status, e.message) }
+
+// noChange は、同じ設定を入れ直したときの失敗かを返す。
+func noChange(err error) bool {
+	e, ok := errors.AsType[*apiError](err)
+	return ok && (strings.Contains(e.message, "No changes") || strings.Contains(e.message, "not been changed") || strings.Contains(e.message, "NotChanged"))
+}
+
+func (z *zitadel) call(ctx context.Context, method, path string, in, out any) error {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	return z.send(ctx, method, path, "application/json", b, out)
+}
+
+func (z *zitadel) send(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, z.url+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+z.token)
+	req.Header.Set("Content-Type", contentType)
+	res, err := z.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode >= http.StatusBadRequest {
+		var e struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(b, &e)
+		return &apiError{res.StatusCode, e.Message}
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(b, out)
+}
+
+const (
+	projects = "/zitadel.project.v2.ProjectService/"
+	apps     = "/zitadel.application.v2.ApplicationService/"
+)
+
+func (z *zitadel) registerApp(ctx context.Context, clients account.Clients, file string) error {
+	var redirects, logouts []string
+	for _, c := range clients {
+		if c.URL != "" {
+			redirects = append(redirects, c.RedirectURL())
+			logouts = append(logouts, c.HomeURL())
+		}
+	}
+	slices.Sort(redirects)
+	slices.Sort(logouts)
+
+	project, err := z.ensureProject(ctx)
+	if err != nil {
+		return err
+	}
+	var list struct {
+		Applications []struct {
+			ID        string `json:"applicationId"`
+			ProjectID string `json:"projectId"`
+			Name      string `json:"name"`
+			OIDC      struct {
+				ClientID string `json:"clientId"`
+			} `json:"oidcConfiguration"`
+		} `json:"applications"`
+	}
+	if err := z.call(ctx, http.MethodPost, apps+"ListApplications", struct{}{}, &list); err != nil {
+		return err
+	}
+	settings := map[string]any{
+		"redirectUris": redirects, "postLogoutRedirectUris": logouts,
+		"responseTypes": []string{"OIDC_RESPONSE_TYPE_CODE"}, "grantTypes": []string{"OIDC_GRANT_TYPE_AUTHORIZATION_CODE"},
+		"applicationType": "OIDC_APP_TYPE_WEB", "authMethodType": "OIDC_AUTH_METHOD_TYPE_BASIC",
+		"idTokenUserinfoAssertion": true,
+		// https でない戻り先は、手元で動かすときだけ許す。
+		"developmentMode": slices.ContainsFunc(redirects, func(u string) bool { return strings.HasPrefix(u, "http://") }),
+	}
+	for _, a := range list.Applications {
+		if a.ProjectID != project || a.Name != name {
+			continue
+		}
+		in := map[string]any{"applicationId": a.ID, "projectId": project, "oidcConfiguration": settings}
+		if err := z.call(ctx, http.MethodPost, apps+"UpdateApplication", in, nil); err != nil && !noChange(err) {
+			return err
+		}
+		// 秘密の値は後から読めないので、ファイルがなければ作り直す。
+		return writeOnce(file, func() ([]byte, error) {
+			var out struct {
+				ClientSecret string `json:"clientSecret"`
+			}
+			in := map[string]any{"applicationId": a.ID, "projectId": project}
+			if err := z.call(ctx, http.MethodPost, apps+"GenerateClientSecret", in, &out); err != nil {
+				return nil, err
+			}
+			return json.Marshal(login.Credentials{ClientID: a.OIDC.ClientID, ClientSecret: out.ClientSecret})
+		})
+	}
+	// 基盤を作り直したときは、前の登録情報が使えないので置き換える。
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return writeOnce(file, func() ([]byte, error) {
+		var out struct {
+			OIDC struct {
+				ClientID     string `json:"clientId"`
+				ClientSecret string `json:"clientSecret"`
+			} `json:"oidcConfiguration"`
+		}
+		in := map[string]any{"projectId": project, "name": name, "oidcConfiguration": settings}
+		if err := z.call(ctx, http.MethodPost, apps+"CreateApplication", in, &out); err != nil {
+			return nil, err
+		}
+		return json.Marshal(login.Credentials{ClientID: out.OIDC.ClientID, ClientSecret: out.OIDC.ClientSecret})
+	})
+}
+
+func (z *zitadel) ensureProject(ctx context.Context) (string, error) {
+	var list struct {
+		Projects []struct {
+			ID   string `json:"projectId"`
+			Name string `json:"name"`
+		} `json:"projects"`
+	}
+	if err := z.call(ctx, http.MethodPost, projects+"ListProjects", struct{}{}, &list); err != nil {
+		return "", err
+	}
+	for _, p := range list.Projects {
+		if p.Name == name {
+			return p.ID, nil
+		}
+	}
+	var org struct {
+		Org struct {
+			ID string `json:"id"`
+		} `json:"org"`
+	}
+	if err := z.call(ctx, http.MethodGet, "/management/v1/orgs/me", struct{}{}, &org); err != nil {
+		return "", err
+	}
+	var created struct {
+		ID string `json:"projectId"`
+	}
+	err := z.call(ctx, http.MethodPost, projects+"CreateProject", map[string]string{"organizationId": org.Org.ID, "name": name}, &created)
+	return created.ID, err
+}
+
+func (z *zitadel) translate(ctx context.Context) error {
+	t, err := translations()
+	if err != nil {
+		return err
+	}
+	return z.call(ctx, http.MethodPut, "/v2/settings/hosted_login_translation", map[string]any{"instance": true, "locale": "ja", "translations": t}, nil)
+}
+
+// translations は、元の訳に wording を重ねる。
+func translations() (map[string]any, error) {
+	var t map[string]any
+	if err := json.Unmarshal(japanese, &t); err != nil {
+		return nil, err
+	}
+	for key, text := range wording {
+		path := strings.Split(key, ".")
+		m := t
+		for _, p := range path[:len(path)-1] {
+			next, ok := m[p].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("訳に %s がありません", key)
+			}
+			m = next
+		}
+		last := path[len(path)-1]
+		if _, ok := m[last].(string); !ok {
+			return nil, fmt.Errorf("訳に %s がありません", key)
+		}
+		m[last] = text
+	}
+	return t, nil
+}
+
+func (z *zitadel) brand(ctx context.Context) error {
+	err := z.call(ctx, http.MethodPut, "/admin/v1/policies/label", map[string]any{
+		"primaryColor": "#18181b", "backgroundColor": "#ffffff", "warnColor": "#b32110", "fontColor": "#18181b",
+		"disableWatermark": true, "hideLoginNameSuffix": true, "themeMode": "THEME_MODE_LIGHT",
+	}, nil)
+	if err != nil && !noChange(err) {
+		return err
+	}
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	part, err := w.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": {`form-data; name="file"; filename="logo.svg"`}, "Content-Type": {"image/svg+xml"},
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := part.Write(logo); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if err := z.send(ctx, http.MethodPost, "/assets/v1/instance/policy/label/logo", w.FormDataContentType(), body.Bytes(), nil); err != nil {
+		return err
+	}
+	return z.call(ctx, http.MethodPost, "/admin/v1/policies/label/_activate", struct{}{}, nil)
+}
