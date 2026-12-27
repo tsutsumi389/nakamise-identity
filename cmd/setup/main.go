@@ -329,8 +329,11 @@ func (z *zitadel) translate(ctx context.Context) error {
 			return err
 		}
 	}
-	// 言葉を選んでいない人にも、日本語のメールを送る。
+	// 登録した人の言葉は空になり、使える言葉のどれかでメールが届く。日本語だけにして、必ず日本語で届くようにする。
 	if err := z.call(ctx, http.MethodPut, "/admin/v1/languages/default/ja", struct{}{}, nil); err != nil && !noChange(err) {
+		return err
+	}
+	if err := z.call(ctx, http.MethodPut, "/admin/v1/restrictions", map[string]any{"allowedLanguages": map[string]any{"list": []string{"ja"}}}, nil); err != nil && !noChange(err) {
 		return err
 	}
 	for kind, text := range mails {
