@@ -73,7 +73,15 @@ func (h *Login) StartLogin(ctx context.Context, req *connect.Request[identityv1.
 		return nil, err
 	}
 	loginToken, state, nonce, verifier := rand.Text(), rand.Text(), rand.Text(), rand.Text()+rand.Text()
-	u, err := h.Provider.AuthURL(ctx, c.RedirectURL(), state, nonce, verifier, req.Msg.GetRegister())
+	var prompt string
+	switch {
+	case req.Msg.GetRegister():
+		prompt = login.PromptCreate
+	case c.Kind != authn.KindMember:
+		// 買い物のアカウントのまま仕事の画面に入らないよう、選び直せるようにする。
+		prompt = login.PromptSelect
+	}
+	u, err := h.Provider.AuthURL(ctx, c.RedirectURL(), state, nonce, verifier, prompt)
 	if err != nil {
 		return nil, err
 	}

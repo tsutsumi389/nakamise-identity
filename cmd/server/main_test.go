@@ -442,3 +442,22 @@ func TestClients(t *testing.T) {
 		t.Fatal("秘密鍵が公開されています")
 	}
 }
+
+// 仕事の画面では、ログイン済みでもアカウントを選ばせる。購入画面では選ばせない。
+func TestLoginPrompt(t *testing.T) {
+	e := start(t)
+	for _, c := range []struct {
+		screen   string
+		register bool
+		want     string
+	}{{"shop", false, ""}, {"shop", true, "create"}, {"portal", false, "select_account"}, {"portal", true, "create"}, {"admin", false, "select_account"}} {
+		res, err := e.as(c.screen, secret).StartLogin(t.Context(), connect.NewRequest(&identityv1.StartLoginRequest{Register: c.register}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(res.Msg.GetAuthorizationUrl())
+		if err != nil || u.Query().Get("prompt") != c.want {
+			t.Errorf("%s 登録=%v: got %s %v", c.screen, c.register, u, err)
+		}
+	}
+}

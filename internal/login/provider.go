@@ -121,8 +121,14 @@ func (p *Provider) get(ctx context.Context) (*endpoints, error) {
 	return p.known, nil
 }
 
+// AuthURL の prompt。空なら、ログイン済みの人をそのまま通す。
+const (
+	PromptCreate = "create"         // 新しいアカウントを作る
+	PromptSelect = "select_account" // ログイン済みでも、どのアカウントを使うかを選ばせる
+)
+
 // AuthURL は、利用者を移すログイン画面のURLを返す。
-func (p *Provider) AuthURL(ctx context.Context, redirectURL, state, nonce, verifier string, register bool) (string, error) {
+func (p *Provider) AuthURL(ctx context.Context, redirectURL, state, nonce, verifier, prompt string) (string, error) {
 	e, err := p.get(ctx)
 	if err != nil {
 		return "", err
@@ -130,8 +136,8 @@ func (p *Provider) AuthURL(ctx context.Context, redirectURL, state, nonce, verif
 	o := e.oauth
 	o.RedirectURL = redirectURL
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)}
-	if register {
-		opts = append(opts, oauth2.SetAuthURLParam("prompt", "create"))
+	if prompt != "" {
+		opts = append(opts, oauth2.SetAuthURLParam("prompt", prompt))
 	}
 	return o.AuthCodeURL(state, opts...), nil
 }
