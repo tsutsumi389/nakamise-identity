@@ -22,7 +22,7 @@ import (
 
 const roleAdmin = "admin"
 
-var roles = []string{roleAdmin, "shop_reviewer", "product_reviewer", "accountant"}
+var roles = []string{roleAdmin, "shop_reviewer", "product_reviewer", "accountant", "support"}
 
 // Staff は StaffService の実装。
 type Staff struct{ DB *pgxpool.Pool }
