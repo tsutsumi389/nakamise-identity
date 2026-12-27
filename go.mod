@@ -7,7 +7,7 @@ require (
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/go-jose/go-jose/v4 v4.1.8
 	github.com/jackc/pgx/v5 v5.14.1
-	github.com/tsutsumi389/nakamise-contracts v0.0.0-20261227065400-3c56a487cd3c
+	github.com/tsutsumi389/nakamise-contracts v0.0.0-20261227074831-5cf6d529962d
 	github.com/tsutsumi389/nakamise-service-kit v0.0.0-20261227061706-9a166a61283e
 	golang.org/x/oauth2 v0.36.0
 	google.golang.org/protobuf v1.36.12
