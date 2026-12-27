@@ -20,8 +20,9 @@ WHERE token_hash = $1 AND client_id = $2 AND idle_until > now() AND expires_at >
 -- name: TouchSession :exec
 UPDATE sessions SET last_used_at = now(), idle_until = $2 WHERE token_hash = $1;
 
--- name: DeleteSession :execrows
-DELETE FROM sessions WHERE token_hash = $1 AND client_id = $2;
+-- name: DeleteSession :one
+DELETE FROM sessions WHERE token_hash = $1 AND client_id = $2
+RETURNING (SELECT a.email FROM accounts a WHERE a.id = sessions.account_id)::text AS email;
 
 -- name: DeleteExpired :exec
 WITH a AS (DELETE FROM login_attempts WHERE expires_at < now())

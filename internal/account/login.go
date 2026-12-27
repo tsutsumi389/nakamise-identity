@@ -212,10 +212,12 @@ func (h *Login) Logout(ctx context.Context, req *connect.Request[identityv1.Logo
 	if err != nil {
 		return nil, err
 	}
-	if _, err := store.New(h.DB).DeleteSession(ctx, store.DeleteSessionParams{TokenHash: hashOf(req.Msg.GetSessionToken()), ClientID: c.Name}); err != nil {
+	// すでに切れていたときは email が空になり、誰のログインを終えるかをログイン画面が尋ねる。
+	email, err := store.New(h.DB).DeleteSession(ctx, store.DeleteSessionParams{TokenHash: hashOf(req.Msg.GetSessionToken()), ClientID: c.Name})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
-	return connect.NewResponse(&identityv1.LogoutResponse{LogoutUrl: h.Provider.LogoutURL(ctx, c.HomeURL())}), nil
+	return connect.NewResponse(&identityv1.LogoutResponse{LogoutUrl: h.Provider.LogoutURL(ctx, c.HomeURL(), email)}), nil
 }
 
 func (h *Login) IssueGuestToken(ctx context.Context, req *connect.Request[identityv1.IssueGuestTokenRequest]) (*connect.Response[identityv1.IssueGuestTokenResponse], error) {

@@ -177,10 +177,15 @@ func (p *Provider) Exchange(ctx context.Context, redirectURL, code, nonce, verif
 }
 
 // LogoutURL は、基盤の側のログインも終わらせ、homeURL へ戻すURLを返す。
-func (p *Provider) LogoutURL(ctx context.Context, homeURL string) string {
+// email があれば、ログイン画面はその人のログインを、確認せずに終わらせる。
+func (p *Provider) LogoutURL(ctx context.Context, homeURL, email string) string {
 	e, err := p.get(ctx)
 	if err != nil || e.endSession == "" {
 		return homeURL
 	}
-	return e.endSession + "?" + url.Values{"client_id": {e.oauth.ClientID}, "post_logout_redirect_uri": {homeURL}}.Encode()
+	q := url.Values{"client_id": {e.oauth.ClientID}, "post_logout_redirect_uri": {homeURL}}
+	if email != "" {
+		q.Set("logout_hint", email)
+	}
+	return e.endSession + "?" + q.Encode()
 }

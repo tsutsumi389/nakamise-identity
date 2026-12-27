@@ -34,8 +34,9 @@ func (q *Queries) DeleteExpired(ctx context.Context) error {
 	return err
 }
 
-const deleteSession = `-- name: DeleteSession :execrows
+const deleteSession = `-- name: DeleteSession :one
 DELETE FROM sessions WHERE token_hash = $1 AND client_id = $2
+RETURNING (SELECT a.email FROM accounts a WHERE a.id = sessions.account_id)::text AS email
 `
 
 type DeleteSessionParams struct {
@@ -43,12 +44,11 @@ type DeleteSessionParams struct {
 	ClientID  string
 }
 
-func (q *Queries) DeleteSession(ctx context.Context, arg DeleteSessionParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteSession, arg.TokenHash, arg.ClientID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) DeleteSession(ctx context.Context, arg DeleteSessionParams) (string, error) {
+	row := q.db.QueryRow(ctx, deleteSession, arg.TokenHash, arg.ClientID)
+	var email string
+	err := row.Scan(&email)
+	return email, err
 }
 
 const deleteStaff = `-- name: DeleteStaff :exec

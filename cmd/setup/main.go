@@ -58,6 +58,26 @@ var wording = map[string]string{
 	"loginname.labels.usernameOrEmail":       "メールアドレス",
 	"register.title":                         "アカウントを作る",
 	"register.description":                   "nakamise で使うアカウントを作ります。",
+	"verify.verify.title":                    "メールアドレスの確認",
+	"verify.verify.description":              "メールで届いた6文字の番号を入力してください。",
+	"verify.verify.labels.code":              "番号",
+	"verify.verify.codeSent":                 "番号をメールで送りました。",
+	"verify.verify.noCodeReceived":           "届きませんか？",
+	"verify.verify.resendCode":               "もう一度送る",
+}
+
+// 利用者に送るメールの文。
+var mails = map[string]map[string]any{
+	"verifyemail": {
+		"title": "メールアドレスの確認", "preHeader": "メールアドレスの確認", "subject": "【nakamise】メールアドレスの確認",
+		"greeting": "nakamise をご利用いただき、ありがとうございます。",
+		"text":     "次の番号を画面に入力するか、下のボタンを押してください。番号: {{.Code}}　心当たりがない場合は、このメールを削除してください。", "buttonText": "メールアドレスを確認する",
+	},
+	"passwordreset": {
+		"title": "パスワードの再設定", "preHeader": "パスワードの再設定", "subject": "【nakamise】パスワードの再設定",
+		"greeting": "パスワードを再設定する手続きを受け付けました。",
+		"text":     "次の番号を画面に入力するか、下のボタンを押してください。番号: {{.Code}}　心当たりがない場合は、何もしなければパスワードは変わりません。", "buttonText": "パスワードを再設定する",
+	},
 }
 
 func main() {
@@ -134,9 +154,12 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("%d %s", e.status, e.message) }
 
 // noChange は、同じ設定を入れ直したときの失敗かを返す。
+// ZITADEL は専用の番号を返さないので、文で見分ける。最初は英語、言葉を日本語に変えた後は日本語で返る。
 func noChange(err error) bool {
 	e, ok := errors.AsType[*apiError](err)
-	return ok && (strings.Contains(e.message, "No changes") || strings.Contains(e.message, "not been changed") || strings.Contains(e.message, "NotChanged"))
+	return ok && slices.ContainsFunc([]string{
+		"no changes", "not changed", "not been changed", "変更はありません", "変更は見つかりません", "変更されていません",
+	}, func(text string) bool { return strings.Contains(strings.ToLower(e.message), text) })
 }
 
 func (z *zitadel) call(ctx context.Context, method, path string, in, out any) error {
@@ -291,7 +314,31 @@ func (z *zitadel) translate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return z.call(ctx, http.MethodPut, "/v2/settings/hosted_login_translation", map[string]any{"instance": true, "locale": "ja", "translations": t}, nil)
+	var me struct {
+		Org struct {
+			ID string `json:"id"`
+		} `json:"org"`
+	}
+	if err := z.call(ctx, http.MethodGet, "/management/v1/orgs/me", nil, &me); err != nil {
+		return err
+	}
+	// 登録やパスワードの設定では組織の訳が使われ、ない言語は全体の訳を継がずに英語になる。両方に入れる。
+	for level, value := range map[string]any{"instance": true, "organizationId": me.Org.ID} {
+		in := map[string]any{level: value, "locale": "ja", "translations": t}
+		if err := z.call(ctx, http.MethodPut, "/v2/settings/hosted_login_translation", in, nil); err != nil {
+			return err
+		}
+	}
+	// 言葉を選んでいない人にも、日本語のメールを送る。
+	if err := z.call(ctx, http.MethodPut, "/admin/v1/languages/default/ja", struct{}{}, nil); err != nil && !noChange(err) {
+		return err
+	}
+	for kind, text := range mails {
+		if err := z.call(ctx, http.MethodPut, "/admin/v1/text/message/"+kind+"/ja", text, nil); err != nil && !noChange(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // translations は、元の訳に wording を重ねる。

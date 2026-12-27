@@ -252,7 +252,7 @@ func TestMemberLogin(t *testing.T) {
 	wantCode(t, "別の画面のログイン", err, connect.CodeUnauthenticated)
 
 	out, err := e.as("shop", secret).Logout(ctx, connect.NewRequest(&identityv1.LogoutRequest{SessionToken: res.GetSessionToken()}))
-	if err != nil || !strings.HasPrefix(out.Msg.GetLogoutUrl(), e.provider.url+"/end?") || !strings.Contains(out.Msg.GetLogoutUrl(), url.QueryEscape("http://shop.test/")) {
+	if err != nil || !strings.HasPrefix(out.Msg.GetLogoutUrl(), e.provider.url+"/end?") || !strings.Contains(out.Msg.GetLogoutUrl(), url.QueryEscape("http://shop.test/")) || !strings.Contains(out.Msg.GetLogoutUrl(), "logout_hint=") {
 		t.Fatalf("got %v %v", out, err)
 	}
 	_, err = e.issue("shop", res.GetSessionToken())
