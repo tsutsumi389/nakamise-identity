@@ -14,11 +14,11 @@ import (
 	"github.com/tsutsumi389/nakamise-identity/internal/store"
 )
 
-// Contact は ContactService の実装。個人情報を返すので、他のサービスだけに使わせる。
+// Contact は ContactService の実装。個人情報を返すので、知らせを送る notification だけに使わせる。
 type Contact struct{ DB *pgxpool.Pool }
 
 func (h *Contact) GetContact(ctx context.Context, req *connect.Request[identityv1.GetContactRequest]) (*connect.Response[identityv1.GetContactResponse], error) {
-	if err := authn.RequireKind(ctx, authn.KindService); err != nil {
+	if err := authn.RequireService(ctx, "notification"); err != nil {
 		return nil, err
 	}
 	if _, err := uuid.Parse(req.Msg.GetAccountId()); err != nil {

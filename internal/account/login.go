@@ -38,7 +38,12 @@ type Login struct {
 	DB       *pgxpool.Pool
 	Provider *login.Provider
 	Signer   *token.Signer
+	// RequireStaffMFA は、運営スタッフに二段階認証を求めるか。
+	RequireStaffMFA bool
 }
+
+// errSecondFactor は、運営スタッフが二段階認証を済ませていないこと。
+var errSecondFactor = errors.New("二段階認証が済んでいません")
 
 // hashOf は、ブラウザーに渡した値を保存用に変える。値は十分に長い乱数なので、塩は使わない。
 func hashOf(v string) []byte {
@@ -72,16 +77,30 @@ func (h *Login) StartLogin(ctx context.Context, req *connect.Request[identityv1.
 	if err != nil {
 		return nil, err
 	}
-	loginToken, state, nonce, verifier := rand.Text(), rand.Text(), rand.Text(), rand.Text()+rand.Text()
 	var prompt string
 	switch {
 	case req.Msg.GetRegister():
 		prompt = login.PromptCreate
+	case c.Kind == authn.KindStaff && h.RequireStaffMFA:
+		// 開いたままのブラウザーから運営の画面に入れないよう、毎回確かめ直す。
+		prompt = login.PromptLogin
 	case c.Kind != authn.KindMember:
 		// 買い物のアカウントのまま仕事の画面に入らないよう、選び直せるようにする。
 		prompt = login.PromptSelect
 	}
-	u, err := h.Provider.AuthURL(ctx, c.RedirectURL(), state, nonce, verifier, prompt)
+	res, err := h.begin(ctx, c, func(state, nonce, verifier string) (string, error) {
+		return h.Provider.AuthURL(ctx, c.RedirectURL(), state, nonce, verifier, prompt)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(res), nil
+}
+
+// begin は、ログインの途中の値を作って保存し、利用者を移すURLと一緒に返す。
+func (h *Login) begin(ctx context.Context, c *Client, urlOf func(state, nonce, verifier string) (string, error)) (*identityv1.StartLoginResponse, error) {
+	loginToken, state, nonce, verifier := rand.Text(), rand.Text(), rand.Text(), rand.Text()+rand.Text()
+	u, err := urlOf(state, nonce, verifier)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +109,7 @@ func (h *Login) StartLogin(ctx context.Context, req *connect.Request[identityv1.
 	}); err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&identityv1.StartLoginResponse{AuthorizationUrl: u, LoginToken: loginToken}), nil
+	return &identityv1.StartLoginResponse{AuthorizationUrl: u, LoginToken: loginToken}, nil
 }
 
 func (h *Login) CompleteLogin(ctx context.Context, req *connect.Request[identityv1.CompleteLoginRequest]) (*connect.Response[identityv1.CompleteLoginResponse], error) {
@@ -134,6 +153,10 @@ func (h *Login) CompleteLogin(ctx context.Context, req *connect.Request[identity
 		if viewer, err = viewerOf(ctx, q, c.Kind, acc); err != nil {
 			return err
 		}
+		// 登録のある人にだけ設定を求める。済むまでは、上の結び付けも取り消す。
+		if c.Kind == authn.KindStaff && h.RequireStaffMFA && !id.MFA {
+			return errSecondFactor
+		}
 		if err := q.InsertSession(ctx, store.InsertSessionParams{
 			TokenHash: hashOf(session), AccountID: acc.ID, ClientID: c.Name, IdleUntil: now.Add(life.idle), ExpiresAt: now.Add(life.total),
 		}); err != nil {
@@ -142,6 +165,15 @@ func (h *Login) CompleteLogin(ctx context.Context, req *connect.Request[identity
 		actor := authn.WithPrincipal(ctx, authn.Principal{Subject: acc.ID, Kind: c.Kind})
 		return audit.Record(actor, tx, audit.Entry{Action: "login", Target: acc.ID, Detail: map[string]string{"client": c.Name}})
 	})
+	if errors.Is(err, errSecondFactor) {
+		next, err := h.begin(ctx, c, func(state, nonce, verifier string) (string, error) {
+			return h.Provider.SecondFactorURL(ctx, c.RedirectURL(), state, nonce, verifier, id.LoginName)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&identityv1.CompleteLoginResponse{SecondFactor: next}), nil
+	}
 	if err != nil {
 		return nil, err
 	}

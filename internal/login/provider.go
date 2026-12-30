@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,10 @@ type Credentials struct {
 type Identity struct {
 	Subject, Email, Name string
 	EmailVerified        bool
+	// LoginName は、ログイン画面での呼び名。
+	LoginName string
+	// MFA は、2つの要素（パスワードと認証アプリなど）か、パスキーで確かめたか。
+	MFA bool
 }
 
 // Provider はログイン基盤。
@@ -125,6 +130,7 @@ func (p *Provider) get(ctx context.Context) (*endpoints, error) {
 const (
 	PromptCreate = "create"         // 新しいアカウントを作る
 	PromptSelect = "select_account" // ログイン済みでも、どのアカウントを使うかを選ばせる
+	PromptLogin  = "login"          // ログイン済みでも、パスワードから確かめ直す
 )
 
 // AuthURL は、利用者を移すログイン画面のURLを返す。
@@ -140,6 +146,36 @@ func (p *Provider) AuthURL(ctx context.Context, redirectURL, state, nonce, verif
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", prompt))
 	}
 	return o.AuthCodeURL(state, opts...), nil
+}
+
+// SecondFactorURL は、パスワードで確かめた人を移す、二段階認証の設定の画面のURLを返す。
+// 基盤には「この画面の人だけ二段階認証を求める」設定がないので、続きのログインをこちらで始め、その番号を設定の画面に渡す。
+func (p *Provider) SecondFactorURL(ctx context.Context, redirectURL, state, nonce, verifier, loginName string) (string, error) {
+	start, err := p.AuthURL(ctx, redirectURL, state, nonce, verifier, "")
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, start, nil)
+	if err != nil {
+		return "", err
+	}
+	c := *p.http
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, err := c.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("login: 続きのログインの開始: %w", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	next, err := res.Location()
+	if err != nil {
+		return "", fmt.Errorf("login: 続きのログインの開始: %d が返りました", res.StatusCode)
+	}
+	id := next.Query().Get("authRequest")
+	if id == "" {
+		return "", errors.New("login: 続きのログインの番号がありません")
+	}
+	q := url.Values{"loginName": {loginName}, "requestId": {"oidc_" + id}, "force": {"true"}, "checkAfter": {"true"}}
+	return strings.TrimSuffix(p.config.Issuer, "/") + "/ui/v2/login/mfa/set?" + q.Encode(), nil
 }
 
 // Exchange は、ログイン画面から戻った code を、ログインした人の情報に替える。
@@ -166,11 +202,13 @@ func (p *Provider) Exchange(ctx context.Context, redirectURL, code, nonce, verif
 		return Identity{}, ErrRejected
 	}
 	var c struct {
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
-		Name          string `json:"name"`
-		Family        string `json:"family_name"`
-		Given         string `json:"given_name"`
+		Email         string   `json:"email"`
+		EmailVerified bool     `json:"email_verified"`
+		Name          string   `json:"name"`
+		Family        string   `json:"family_name"`
+		Given         string   `json:"given_name"`
+		LoginName     string   `json:"preferred_username"`
+		Methods       []string `json:"amr"`
 	}
 	if err := id.Claims(&c); err != nil {
 		return Identity{}, fmt.Errorf("login: 利用者の情報: %w", err)
@@ -179,7 +217,10 @@ func (p *Provider) Exchange(ctx context.Context, redirectURL, code, nonce, verif
 	if c.Family != "" && c.Given != "" {
 		name = c.Family + " " + c.Given
 	}
-	return Identity{Subject: id.Subject, Email: strings.ToLower(c.Email), EmailVerified: c.EmailVerified, Name: name}, nil
+	return Identity{
+		Subject: id.Subject, Email: strings.ToLower(c.Email), EmailVerified: c.EmailVerified, Name: name,
+		LoginName: c.LoginName, MFA: slices.Contains(c.Methods, "mfa"),
+	}, nil
 }
 
 // LogoutURL は、基盤の側のログインも終わらせ、homeURL へ戻すURLを返す。
