@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tsutsumi389/nakamise-service-kit/config"
@@ -36,6 +37,8 @@ import (
 const (
 	name      = "nakamise"
 	waitLimit = 3 * time.Minute
+	// ZITADEL の準備を待つ間隔。
+	retryInterval = 500 * time.Millisecond
 )
 
 // ZITADEL のログイン画面の日本語訳。サーバー側にないため、画面のソースから写した（MIT、LICENSE.zitadel-login）。
@@ -170,7 +173,37 @@ func (z *zitadel) call(ctx context.Context, method, path string, in, out any) er
 	return z.send(ctx, method, path, "application/json", b, out)
 }
 
+// notReady は、ZITADEL の準備が終わる前に断られた要求かを返す。どれも処理されていないので、送り直しても二重にならない。
+func notReady(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	e, ok := errors.AsType[*apiError](err)
+	if !ok {
+		return false
+	}
+	// 起動の直後は、ZITADEL の入口が中の処理につなげないことがある。
+	return e.status == http.StatusServiceUnavailable && strings.Contains(e.message, "connection refused") ||
+		// 既定の言語を変えた直後は、使える言語を決めるときに、前の既定の言語と比べられることがある。
+		strings.Contains(e.message, "COMMAND-L0m2u")
+}
+
+// send は、準備が終わる前に断られた要求を、ctx の期限まで送り直す。
 func (z *zitadel) send(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	for {
+		err := z.sendOnce(ctx, method, path, contentType, body, out)
+		if !notReady(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(retryInterval):
+		}
+	}
+}
+
+func (z *zitadel) sendOnce(ctx context.Context, method, path, contentType string, body []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, z.url+path, bytes.NewReader(body))
 	if err != nil {
 		return err
