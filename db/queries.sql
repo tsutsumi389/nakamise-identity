@@ -66,3 +66,19 @@ INSERT INTO staff (id, email, roles) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 
 
 -- name: GetAccount :one
 SELECT * FROM accounts WHERE id = $1;
+
+-- before より前に始めたログインを終わらせ、ログイン画面に残ったログインでも入れないようにする。
+-- name: EndLogins :execrows
+WITH a AS (
+    UPDATE accounts SET login_after = GREATEST(login_after, sqlc.arg(before)::timestamptz) WHERE subject = sqlc.arg(subject) RETURNING id
+)
+DELETE FROM sessions USING a WHERE sessions.account_id = a.id AND sessions.created_at <= sqlc.arg(before)::timestamptz;
+
+-- name: DeleteSessionsOf :execrows
+DELETE FROM sessions WHERE account_id = $1;
+
+-- name: GetProviderCursor :one
+SELECT read_until FROM provider_cursor;
+
+-- name: MoveProviderCursor :exec
+UPDATE provider_cursor SET read_until = GREATEST(read_until, sqlc.arg(read_until)::timestamptz);

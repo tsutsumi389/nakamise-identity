@@ -51,6 +51,18 @@ func (q *Queries) DeleteSession(ctx context.Context, arg DeleteSessionParams) (s
 	return email, err
 }
 
+const deleteSessionsOf = `-- name: DeleteSessionsOf :execrows
+DELETE FROM sessions WHERE account_id = $1
+`
+
+func (q *Queries) DeleteSessionsOf(ctx context.Context, accountID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteSessionsOf, accountID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteStaff = `-- name: DeleteStaff :exec
 DELETE FROM staff WHERE id = $1
 `
@@ -60,8 +72,29 @@ func (q *Queries) DeleteStaff(ctx context.Context, id string) error {
 	return err
 }
 
+const endLogins = `-- name: EndLogins :execrows
+WITH a AS (
+    UPDATE accounts SET login_after = GREATEST(login_after, $1::timestamptz) WHERE subject = $2 RETURNING id
+)
+DELETE FROM sessions USING a WHERE sessions.account_id = a.id AND sessions.created_at <= $1::timestamptz
+`
+
+type EndLoginsParams struct {
+	Before  time.Time
+	Subject string
+}
+
+// before より前に始めたログインを終わらせ、ログイン画面に残ったログインでも入れないようにする。
+func (q *Queries) EndLogins(ctx context.Context, arg EndLoginsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, endLogins, arg.Before, arg.Subject)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAccount = `-- name: GetAccount :one
-SELECT id, subject, email, name, created_at, last_login_at FROM accounts WHERE id = $1
+SELECT id, subject, email, name, created_at, last_login_at, login_after FROM accounts WHERE id = $1
 `
 
 func (q *Queries) GetAccount(ctx context.Context, id string) (Account, error) {
@@ -74,12 +107,24 @@ func (q *Queries) GetAccount(ctx context.Context, id string) (Account, error) {
 		&i.Name,
 		&i.CreatedAt,
 		&i.LastLoginAt,
+		&i.LoginAfter,
 	)
 	return i, err
 }
 
+const getProviderCursor = `-- name: GetProviderCursor :one
+SELECT read_until FROM provider_cursor
+`
+
+func (q *Queries) GetProviderCursor(ctx context.Context) (time.Time, error) {
+	row := q.db.QueryRow(ctx, getProviderCursor)
+	var read_until time.Time
+	err := row.Scan(&read_until)
+	return read_until, err
+}
+
 const getSession = `-- name: GetSession :one
-SELECT sessions.token_hash, sessions.account_id, sessions.client_id, sessions.created_at, sessions.last_used_at, sessions.idle_until, sessions.expires_at, accounts.id, accounts.subject, accounts.email, accounts.name, accounts.created_at, accounts.last_login_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id
+SELECT sessions.token_hash, sessions.account_id, sessions.client_id, sessions.created_at, sessions.last_used_at, sessions.idle_until, sessions.expires_at, accounts.id, accounts.subject, accounts.email, accounts.name, accounts.created_at, accounts.last_login_at, accounts.login_after FROM sessions JOIN accounts ON accounts.id = sessions.account_id
 WHERE token_hash = $1 AND client_id = $2 AND idle_until > now() AND expires_at > now()
 `
 
@@ -110,6 +155,7 @@ func (q *Queries) GetSession(ctx context.Context, arg GetSessionParams) (GetSess
 		&i.Account.Name,
 		&i.Account.CreatedAt,
 		&i.Account.LastLoginAt,
+		&i.Account.LoginAfter,
 	)
 	return i, err
 }
@@ -302,6 +348,15 @@ func (q *Queries) LockStaff(ctx context.Context) error {
 	return err
 }
 
+const moveProviderCursor = `-- name: MoveProviderCursor :exec
+UPDATE provider_cursor SET read_until = GREATEST(read_until, $1::timestamptz)
+`
+
+func (q *Queries) MoveProviderCursor(ctx context.Context, readUntil time.Time) error {
+	_, err := q.db.Exec(ctx, moveProviderCursor, readUntil)
+	return err
+}
+
 const takeLoginAttempt = `-- name: TakeLoginAttempt :one
 DELETE FROM login_attempts WHERE token_hash = $1 AND client_id = $2 RETURNING token_hash, client_id, state, nonce, verifier, expires_at
 `
@@ -343,7 +398,7 @@ func (q *Queries) TouchSession(ctx context.Context, arg TouchSessionParams) erro
 const upsertAccount = `-- name: UpsertAccount :one
 INSERT INTO accounts (id, subject, email, name) VALUES ($1, $2, $3, $4)
 ON CONFLICT (subject) DO UPDATE SET email = excluded.email, name = excluded.name, last_login_at = now()
-RETURNING id, subject, email, name, created_at, last_login_at
+RETURNING id, subject, email, name, created_at, last_login_at, login_after
 `
 
 type UpsertAccountParams struct {
@@ -368,6 +423,7 @@ func (q *Queries) UpsertAccount(ctx context.Context, arg UpsertAccountParams) (A
 		&i.Name,
 		&i.CreatedAt,
 		&i.LastLoginAt,
+		&i.LoginAfter,
 	)
 	return i, err
 }

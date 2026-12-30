@@ -45,6 +45,9 @@ type Login struct {
 // errSecondFactor は、運営スタッフが二段階認証を済ませていないこと。
 var errSecondFactor = errors.New("二段階認証が済んでいません")
 
+// errStale は、ログイン画面で確かめたのが、ログインを終わらせた時刻より前であること。
+var errStale = errors.New("パスワードから確かめ直す必要があります")
+
 // hashOf は、ブラウザーに渡した値を保存用に変える。値は十分に長い乱数なので、塩は使わない。
 func hashOf(v string) []byte {
 	h := sha256.Sum256([]byte(v))
@@ -144,6 +147,9 @@ func (h *Login) CompleteLogin(ctx context.Context, req *connect.Request[identity
 		if err != nil {
 			return err
 		}
+		if id.AuthTime.Before(acc.LoginAfter.Truncate(time.Second)) { // 基盤の時刻は秒まで
+			return errStale
+		}
 		// 他人のメールアドレスを名乗れないよう、確認済みのものだけを結び付ける。
 		if c.Kind == authn.KindStaff && id.EmailVerified {
 			if err := q.LinkStaff(ctx, store.LinkStaffParams{Email: id.Email, AccountID: &acc.ID}); err != nil {
@@ -168,6 +174,15 @@ func (h *Login) CompleteLogin(ctx context.Context, req *connect.Request[identity
 	if errors.Is(err, errSecondFactor) {
 		next, err := h.begin(ctx, c, func(state, nonce, verifier string) (string, error) {
 			return h.Provider.SecondFactorURL(ctx, c.RedirectURL(), state, nonce, verifier, id.LoginName)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&identityv1.CompleteLoginResponse{SecondFactor: next}), nil
+	}
+	if errors.Is(err, errStale) {
+		next, err := h.begin(ctx, c, func(state, nonce, verifier string) (string, error) {
+			return h.Provider.AuthURL(ctx, c.RedirectURL(), state, nonce, verifier, login.PromptLogin)
 		})
 		if err != nil {
 			return nil, err
@@ -252,9 +267,41 @@ func (h *Login) Logout(ctx context.Context, req *connect.Request[identityv1.Logo
 	if err != nil {
 		return nil, err
 	}
+	if req.Msg.GetEverywhere() {
+		return h.logoutEverywhere(ctx, c, req.Msg.GetSessionToken())
+	}
 	// すでに切れていたときは email が空になり、誰のログインを終えるかをログイン画面が尋ねる。
 	email, err := store.New(h.DB).DeleteSession(ctx, store.DeleteSessionParams{TokenHash: hashOf(req.Msg.GetSessionToken()), ClientID: c.Name})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	return connect.NewResponse(&identityv1.LogoutResponse{LogoutUrl: h.Provider.LogoutURL(ctx, c.HomeURL(), email)}), nil
+}
+
+// logoutEverywhere は、この人のすべての端末と画面のログインを終わらせる。
+func (h *Login) logoutEverywhere(ctx context.Context, c *Client, session string) (*connect.Response[identityv1.LogoutResponse], error) {
+	var email string
+	err := postgres.InTx(ctx, h.DB, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		row, err := q.GetSession(ctx, store.GetSessionParams{TokenHash: hashOf(session), ClientID: c.Name})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return expired()
+		}
+		if err != nil {
+			return err
+		}
+		email = row.Account.Email
+		n, err := q.DeleteSessionsOf(ctx, row.Account.ID)
+		if err != nil {
+			return err
+		}
+		if _, err := q.EndLogins(ctx, store.EndLoginsParams{Subject: row.Account.Subject, Before: time.Now()}); err != nil {
+			return err
+		}
+		actor := authn.WithPrincipal(ctx, authn.Principal{Subject: row.Account.ID, Kind: c.Kind})
+		return audit.Record(actor, tx, audit.Entry{Action: "logout.everywhere", Target: row.Account.ID, Detail: map[string]any{"client": c.Name, "sessions": n}})
+	})
+	if err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&identityv1.LogoutResponse{LogoutUrl: h.Provider.LogoutURL(ctx, c.HomeURL(), email)}), nil

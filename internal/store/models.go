@@ -15,6 +15,7 @@ type Account struct {
 	Name        string
 	CreatedAt   time.Time
 	LastLoginAt time.Time
+	LoginAfter  time.Time
 }
 
 type LoginAttempt struct {
@@ -24,6 +25,11 @@ type LoginAttempt struct {
 	Nonce     string
 	Verifier  string
 	ExpiresAt time.Time
+}
+
+type ProviderCursor struct {
+	OnlyOne   bool
+	ReadUntil time.Time
 }
 
 type Session struct {

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -31,6 +33,7 @@ import (
 	"github.com/tsutsumi389/nakamise-service-kit/testkit"
 
 	"github.com/tsutsumi389/nakamise-identity/db"
+	"github.com/tsutsumi389/nakamise-identity/internal/account"
 	"github.com/tsutsumi389/nakamise-identity/internal/login"
 	"github.com/tsutsumi389/nakamise-identity/internal/token"
 )
@@ -39,6 +42,8 @@ type user struct {
 	sub, email   string
 	unverified   bool
 	passwordOnly bool // 二段階認証をしていない
+	// authTime は、ログイン画面で最後に確かめた時刻。空なら今。
+	authTime time.Time
 }
 
 type grant struct {
@@ -50,6 +55,9 @@ type grant struct {
 type provider struct {
 	url    string
 	grants map[string]grant
+	// ended は、パスワードを変えた人と、その時刻。
+	mu    sync.Mutex
+	ended map[string]time.Time
 	// started は、サーバーから最後に始めたログインのURL。
 	started string
 }
@@ -68,7 +76,7 @@ func newProvider(t *testing.T) *provider {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &provider{grants: map[string]grant{}}
+	p := &provider{grants: map[string]grant{}, ended: map[string]time.Time{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -81,6 +89,19 @@ func newProvider(t *testing.T) *provider {
 		p.started = p.url + "/authorize?" + r.URL.RawQuery
 		w.Header().Set("Location", "/ui/v2/login/login?authRequest=V2_1")
 		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("POST /admin/v1/events/_search", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer viewer" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		events := []any{}
+		for sub, at := range p.ended {
+			events = append(events, map[string]any{"aggregate": map[string]string{"id": sub}, "creationDate": at})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"events": events})
 	})
 	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{set.Keys[0].Public()}})
@@ -100,8 +121,12 @@ func newProvider(t *testing.T) *provider {
 		if g.user.passwordOnly {
 			methods = methods[:1]
 		}
+		at := g.user.authTime
+		if at.IsZero() {
+			at = time.Now()
+		}
 		idToken, err := jwt.Signed(signer).Claims(map[string]any{
-			"iss": p.url, "aud": "app", "sub": g.user.sub, "exp": time.Now().Add(time.Hour).Unix(), "nonce": g.nonce,
+			"iss": p.url, "aud": "app", "sub": g.user.sub, "exp": time.Now().Add(time.Hour).Unix(), "nonce": g.nonce, "auth_time": at.Unix(),
 			"email": g.user.email, "email_verified": !g.user.unverified, "name": "花子 見本", "given_name": "花子", "family_name": "見本", "preferred_username": g.user.email, "amr": methods,
 		}).Serialize()
 		if err != nil {
@@ -152,14 +177,14 @@ func start(t *testing.T) env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"keys": keys, "creds": creds} {
+	for name, b := range map[string][]byte{"keys": keys, "creds": creds, "viewer": []byte("viewer\n")} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for k, v := range map[string]string{
 		"AUTH_ISSUER": "http://identity.test", "AUTH_AUDIENCE": "nakamise", "SIGNING_KEYS_FILE": filepath.Join(dir, "keys"),
-		"OIDC_ISSUER": p.url, "OIDC_CREDENTIALS_FILE": filepath.Join(dir, "creds"), "FIRST_ADMIN_EMAIL": "Admin@example.com",
+		"OIDC_ISSUER": p.url, "OIDC_CREDENTIALS_FILE": filepath.Join(dir, "creds"), "OIDC_VIEWER_TOKEN_FILE": filepath.Join(dir, "viewer"), "FIRST_ADMIN_EMAIL": "Admin@example.com",
 		"CLIENTS": `[{"name":"shop","secret":"` + secret + `","kind":"member","url":"http://shop.test"},
 			{"name":"portal","secret":"` + secret + `","kind":"seller","url":"http://portal.test"},
 			{"name":"admin","secret":"` + secret + `","kind":"staff","url":"http://admin.test"},
@@ -278,6 +303,84 @@ func TestMemberLogin(t *testing.T) {
 	}
 	_, err = e.issue("shop", stored)
 	wantCode(t, "保存した値", err, connect.CodeUnauthenticated)
+}
+
+func TestLogoutEverywhere(t *testing.T) {
+	e, ctx := start(t), t.Context()
+	hanako, other := user{sub: "z1", email: "hanako@example.com"}, user{sub: "z2", email: "taro@example.com"}
+	phone, pc, portal, theirs := e.mustLogin("shop", hanako), e.mustLogin("shop", hanako), e.mustLogin("portal", hanako), e.mustLogin("shop", other)
+	logout := func() error {
+		_, err := e.as("shop", secret).Logout(ctx, connect.NewRequest(&identityv1.LogoutRequest{SessionToken: pc.GetSessionToken(), Everywhere: true}))
+		return err
+	}
+	if err := logout(); err != nil {
+		t.Fatal(err)
+	}
+	for what, s := range map[string]struct{ client, token string }{"別の端末": {"shop", phone.GetSessionToken()}, "この端末": {"shop", pc.GetSessionToken()}, "別の画面": {"portal", portal.GetSessionToken()}} {
+		_, err := e.issue(s.client, s.token)
+		wantCode(t, what, err, connect.CodeUnauthenticated)
+	}
+	if _, err := e.issue("shop", theirs.GetSessionToken()); err != nil {
+		t.Fatalf("他の人のログインが終わりました: %v", err)
+	}
+	wantCode(t, "切れたログインから", logout(), connect.CodeUnauthenticated)
+
+	// 別の端末のログイン画面に残ったログインでは、パスワードから確かめ直すまで入れない。
+	old := hanako
+	old.authTime = time.Now().Add(-time.Hour)
+	res := e.mustLogin("shop", old)
+	if res.GetSessionToken() != "" || res.GetAccessToken() != nil || !strings.Contains(res.GetSecondFactor().GetAuthorizationUrl(), "prompt=login") {
+		t.Fatalf("got %v", res)
+	}
+	if e.mustLogin("shop", hanako).GetSessionToken() == "" {
+		t.Fatal("確かめ直しても入れません")
+	}
+}
+
+func TestChangedPasswordEndsLogins(t *testing.T) {
+	e := start(t)
+	hanako, other := user{sub: "z1", email: "hanako@example.com"}, user{sub: "z2", email: "taro@example.com"}
+	before, theirs := e.mustLogin("shop", hanako).GetSessionToken(), e.mustLogin("shop", other).GetSessionToken()
+	at := time.Now()
+	e.provider.mu.Lock()
+	e.provider.ended["z1"] = at
+	e.provider.mu.Unlock()
+	after := e.mustLogin("shop", hanako).GetSessionToken()
+
+	p, err := login.NewProvider(login.Config{Issuer: e.provider.url, ViewerTokenFile: os.Getenv("OIDC_VIEWER_TOKEN_FILE")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	w := account.Watch{DB: e.app.DB, Provider: p, Log: slog.New(slog.DiscardHandler), Every: 10 * time.Millisecond}
+	go func() { done <- w.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	for limit := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		_, err := e.issue("shop", before)
+		if connect.CodeOf(err) == connect.CodeUnauthenticated && err != nil {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("パスワードを変えても、前のログインが続きます")
+		}
+	}
+	// 何度読み直しても、変えた後のログインと、他の人のログインは続く。
+	time.Sleep(50 * time.Millisecond)
+	for what, s := range map[string]string{"変えた後": after, "他の人": theirs} {
+		if _, err := e.issue("shop", s); err != nil {
+			t.Fatalf("%sのログインが終わりました: %v", what, err)
+		}
+	}
+	hanako.authTime = at.Add(-time.Hour)
+	if e.mustLogin("shop", hanako).GetSessionToken() != "" {
+		t.Fatal("変える前のログイン画面のログインで入れます")
+	}
 }
 
 func TestLoginCannotBeReplayedOrSwapped(t *testing.T) {
