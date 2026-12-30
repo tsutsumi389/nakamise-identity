@@ -1,6 +1,7 @@
 // setup は、ZITADEL に nakamise の設定を入れ、identity が使うファイルを STATE_DIR に書く。何度実行してもよい。
 //
 //   - プロジェクトとアプリの登録。CLIENTS の画面を、ログインの後に戻ってよい場所にする
+//   - パスワードと認証アプリの番号を、続けて間違えられる回数
 //   - ログイン画面の色、ロゴ、日本語の文
 //   - oidc.json（アプリの名前と秘密の値）と signing-keys.json（トークンの署名の鍵）。すでにあれば変えない
 //
@@ -61,6 +62,15 @@ var wording = map[string]string{
 	"loginname.labels.usernameOrEmail":       "メールアドレス",
 	"register.title":                         "アカウントを作る",
 	"register.description":                   "nakamise で使うアカウントを作ります。",
+	"mfa.set.title":                          "二段階認証の設定",
+	"mfa.set.description":                    "パスワードのほかに、もう1つの確かめ方を選んでください。",
+	"otp.verify.title":                       "二段階認証",
+	"otp.set.title":                          "二段階認証の設定",
+	"otp.set.totpRegisterDescription":        "認証アプリでこの画像を読み取り、出てきた6桁の番号を入力してください。",
+	"u2f.set.title":                          "二段階認証の設定",
+	"u2f.set.description":                    "この端末かセキュリティーキーを登録します。",
+	"u2f.verify.title":                       "二段階認証",
+	"authenticator.methods.u2f":              "セキュリティーキー",
 	"verify.verify.title":                    "メールアドレスの確認",
 	"verify.verify.description":              "メールで届いた6文字の番号を入力してください。",
 	"verify.verify.labels.code":              "番号",
@@ -120,6 +130,9 @@ func run(ctx context.Context) error {
 	if err := z.registerApp(ctx, clients, filepath.Join(env["STATE_DIR"], "oidc.json")); err != nil {
 		return fmt.Errorf("アプリの登録: %w", err)
 	}
+	if err := z.limitAttempts(ctx); err != nil {
+		return fmt.Errorf("間違えられる回数: %w", err)
+	}
 	if err := z.translate(ctx); err != nil {
 		return fmt.Errorf("画面の文: %w", err)
 	}
@@ -157,11 +170,11 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("%d %s", e.status, e.message) }
 
 // noChange は、同じ設定を入れ直したときの失敗かを返す。
-// ZITADEL は専用の番号を返さないので、文で見分ける。最初は英語、言葉を日本語に変えた後は日本語で返る。
+// ZITADEL は専用の番号を返さないので、文で見分ける。最初は英語、言葉を日本語に変えた後は日本語で返る。訳がない文は、その名前のまま返る。
 func noChange(err error) bool {
 	e, ok := errors.AsType[*apiError](err)
 	return ok && slices.ContainsFunc([]string{
-		"no changes", "not changed", "not been changed", "変更はありません", "変更は見つかりません", "変更されていません",
+		"no changes", "not changed", "notchanged", "not been changed", "変更はありません", "変更は見つかりません", "変更されていません",
 	}, func(text string) bool { return strings.Contains(strings.ToLower(e.message), text) })
 }
 
@@ -340,6 +353,18 @@ func (z *zitadel) ensureProject(ctx context.Context) (string, error) {
 	}
 	err := z.call(ctx, http.MethodPost, projects+"CreateProject", map[string]string{"organizationId": org.Org.ID, "name": name}, &created)
 	return created.ID, err
+}
+
+// maxAttempts は、続けて間違えられる回数。超えると、運営が解くまでログインできない。
+// 少なくすると、メールアドレスを知っているだけの人が、他人をログインできなくできる。NIST SP 800-63B の上限に合わせる。
+const maxAttempts = 100
+
+func (z *zitadel) limitAttempts(ctx context.Context) error {
+	in := map[string]any{"maxPasswordAttempts": maxAttempts, "maxOtpAttempts": maxAttempts}
+	if err := z.call(ctx, http.MethodPut, "/admin/v1/policies/password/lockout", in, nil); err != nil && !noChange(err) {
+		return err
+	}
+	return nil
 }
 
 func (z *zitadel) translate(ctx context.Context) error {

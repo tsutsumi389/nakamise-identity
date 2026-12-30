@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 
 	"connectrpc.com/connect"
 	"github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/identity/v1/identityv1connect"
@@ -57,7 +58,11 @@ func setup(a *app.App) error {
 		}
 	}
 
-	h := &account.Login{DB: a.DB, Provider: provider, Signer: signer}
+	requireMFA, err := strconv.ParseBool(config.Get("REQUIRE_STAFF_MFA", "true"))
+	if err != nil {
+		return fmt.Errorf("REQUIRE_STAFF_MFA: %w", err)
+	}
+	h := &account.Login{DB: a.DB, Provider: provider, Signer: signer, RequireStaffMFA: requireMFA}
 	a.Server.HandleWith(clients.Authenticate, func(opts ...connect.HandlerOption) (string, http.Handler) {
 		return identityv1connect.NewLoginServiceHandler(h, opts...)
 	})

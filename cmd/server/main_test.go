@@ -36,8 +36,9 @@ import (
 )
 
 type user struct {
-	sub, email string
-	unverified bool
+	sub, email   string
+	unverified   bool
+	passwordOnly bool // 二段階認証をしていない
 }
 
 type grant struct {
@@ -49,6 +50,8 @@ type grant struct {
 type provider struct {
 	url    string
 	grants map[string]grant
+	// started は、サーバーから最後に始めたログインのURL。
+	started string
 }
 
 func newProvider(t *testing.T) *provider {
@@ -73,6 +76,12 @@ func newProvider(t *testing.T) *provider {
 			"end_session_endpoint": p.url + "/end", "id_token_signing_alg_values_supported": []string{"ES256"},
 		})
 	})
+	// 本物と同じく、始めたログインに番号を付けて、ログイン画面へ移す。
+	mux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
+		p.started = p.url + "/authorize?" + r.URL.RawQuery
+		w.Header().Set("Location", "/ui/v2/login/login?authRequest=V2_1")
+		w.WriteHeader(http.StatusFound)
+	})
 	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{set.Keys[0].Public()}})
 	})
@@ -87,9 +96,13 @@ func newProvider(t *testing.T) *provider {
 			return
 		}
 		delete(p.grants, r.FormValue("code"))
+		methods := []string{"pwd", "otp", "mfa"}
+		if g.user.passwordOnly {
+			methods = methods[:1]
+		}
 		idToken, err := jwt.Signed(signer).Claims(map[string]any{
 			"iss": p.url, "aud": "app", "sub": g.user.sub, "exp": time.Now().Add(time.Hour).Unix(), "nonce": g.nonce,
-			"email": g.user.email, "email_verified": !g.user.unverified, "name": "花子 見本", "given_name": "花子", "family_name": "見本",
+			"email": g.user.email, "email_verified": !g.user.unverified, "name": "花子 見本", "given_name": "花子", "family_name": "見本", "preferred_username": g.user.email, "amr": methods,
 		}).Serialize()
 		if err != nil {
 			t.Error(err)
@@ -443,14 +456,61 @@ func TestClients(t *testing.T) {
 	}
 }
 
-// 仕事の画面では、ログイン済みでもアカウントを選ばせる。購入画面では選ばせない。
+// 運営スタッフは、二段階認証が済むまで入れない。
+func TestStaffNeedsSecondFactor(t *testing.T) {
+	e, ctx := start(t), t.Context()
+	_, err := e.login("admin", user{sub: "z2", email: "other@example.com", passwordOnly: true})
+	wantCode(t, "登録のない人", err, connect.CodePermissionDenied)
+
+	admin := user{sub: "z1", email: "admin@example.com", passwordOnly: true}
+	res := e.mustLogin("admin", admin)
+	if res.GetSessionToken() != "" || res.GetAccessToken() != nil || res.GetViewer() != nil {
+		t.Fatalf("二段階認証の前に入れました: %v", res)
+	}
+	var sessions, linked int
+	if err := e.app.DB.QueryRow(ctx, `SELECT (SELECT count(*) FROM sessions), (SELECT count(*) FROM staff WHERE account_id IS NOT NULL)`).Scan(&sessions, &linked); err != nil || sessions+linked != 0 {
+		t.Fatalf("got %d %d %v", sessions, linked, err)
+	}
+	next := res.GetSecondFactor()
+	u, err := url.Parse(next.GetAuthorizationUrl())
+	if err != nil || u.Path != "/ui/v2/login/mfa/set" || u.Query().Get("requestId") != "oidc_V2_1" || u.Query().Get("loginName") != admin.email {
+		t.Fatalf("got %v %v", u, err)
+	}
+
+	// 設定の画面から戻っても、二段階認証が済んでいなければ、もう一度求める。
+	finish := func(loginToken string, u user) *identityv1.CompleteLoginResponse {
+		code, state := e.provider.authorize(t, e.provider.started, u)
+		r, err := e.as("admin", secret).CompleteLogin(ctx, connect.NewRequest(&identityv1.CompleteLoginRequest{LoginToken: loginToken, Code: code, State: state}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Msg
+	}
+	again := finish(next.GetLoginToken(), admin)
+	if again.GetSessionToken() != "" || again.GetSecondFactor() == nil {
+		t.Fatalf("got %v", again)
+	}
+	admin.passwordOnly = false
+	if done := finish(again.GetSecondFactor().GetLoginToken(), admin); !slices.Equal(e.principal(done.GetAccessToken().GetValue()).Roles, []string{"admin"}) {
+		t.Fatalf("got %v", done)
+	}
+
+	// 購入画面と出店者の画面では求めない。
+	for _, screen := range []string{"shop", "portal"} {
+		if e.mustLogin(screen, user{sub: "z3", email: "a@example.com", passwordOnly: true}).GetSessionToken() == "" {
+			t.Errorf("%s に入れません", screen)
+		}
+	}
+}
+
+// 仕事の画面では、ログイン済みでもアカウントを選ばせる。運営の画面では、パスワードから確かめ直す。購入画面では選ばせない。
 func TestLoginPrompt(t *testing.T) {
 	e := start(t)
 	for _, c := range []struct {
 		screen   string
 		register bool
 		want     string
-	}{{"shop", false, ""}, {"shop", true, "create"}, {"portal", false, "select_account"}, {"portal", true, "create"}, {"admin", false, "select_account"}} {
+	}{{"shop", false, ""}, {"shop", true, "create"}, {"portal", false, "select_account"}, {"portal", true, "create"}, {"admin", false, "login"}} {
 		res, err := e.as(c.screen, secret).StartLogin(t.Context(), connect.NewRequest(&identityv1.StartLoginRequest{Register: c.register}))
 		if err != nil {
 			t.Fatal(err)
@@ -462,7 +522,7 @@ func TestLoginPrompt(t *testing.T) {
 	}
 }
 
-// メールアドレスと名前は、他のサービスにだけ返す。
+// メールアドレスと名前は、notification にだけ返す。
 func TestContact(t *testing.T) {
 	e := start(t)
 	id := e.mustLogin("shop", user{sub: "z1", email: "hanako@example.com"}).GetViewer().GetAccountId()
@@ -478,6 +538,7 @@ func TestContact(t *testing.T) {
 	wantCode(t, "いない人", err, connect.CodeNotFound)
 	for _, p := range []authn.Principal{
 		{Subject: id, Kind: authn.KindMember}, {Subject: "s", Kind: authn.KindSeller, ShopIDs: []string{"a"}}, {Subject: "a", Kind: authn.KindStaff, Roles: []string{"admin"}},
+		{Subject: "search", Kind: authn.KindService},
 	} {
 		_, err := get(p, id)
 		wantCode(t, string(p.Kind), err, connect.CodePermissionDenied)
