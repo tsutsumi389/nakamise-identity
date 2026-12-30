@@ -27,7 +27,7 @@ func main() {
 // setup は環境変数を読み、APIとイベントの処理を組み立てる。
 func setup(a *app.App) error {
 	env := map[string]string{}
-	for _, key := range []string{"AUTH_ISSUER", "AUTH_AUDIENCE", "CLIENTS", "SIGNING_KEYS_FILE", "OIDC_ISSUER", "OIDC_CREDENTIALS_FILE"} {
+	for _, key := range []string{"AUTH_ISSUER", "AUTH_AUDIENCE", "CLIENTS", "SIGNING_KEYS_FILE", "OIDC_ISSUER", "OIDC_CREDENTIALS_FILE", "OIDC_VIEWER_TOKEN_FILE"} {
 		v, err := config.Require(key)
 		if err != nil {
 			return err
@@ -48,6 +48,7 @@ func setup(a *app.App) error {
 	}
 	provider, err := login.NewProvider(login.Config{
 		Issuer: env["OIDC_ISSUER"], DialAddress: config.Get("OIDC_DIAL_ADDRESS", ""), CredentialsFile: env["OIDC_CREDENTIALS_FILE"],
+		ViewerTokenFile: env["OIDC_VIEWER_TOKEN_FILE"],
 	})
 	if err != nil {
 		return err
@@ -78,6 +79,7 @@ func setup(a *app.App) error {
 		_, _ = w.Write(signer.PublicKeys())
 	})
 	a.Go(h.Sweep)
+	a.Go(account.Watch{DB: a.DB, Provider: provider, Log: a.Log}.Run)
 
 	sub := event.NewSubscriber(a.Name, a.DB, a.JS, a.Log)
 	account.Subscribe(sub)

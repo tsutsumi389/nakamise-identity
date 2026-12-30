@@ -1,9 +1,10 @@
 // setup は、ZITADEL に nakamise の設定を入れ、identity が使うファイルを STATE_DIR に書く。何度実行してもよい。
 //
 //   - プロジェクトとアプリの登録。CLIENTS の画面を、ログインの後に戻ってよい場所にする
+//   - 初めからある管理者の削除と、identity が基盤を読むだけの権限
 //   - パスワードと認証アプリの番号を、続けて間違えられる回数
 //   - ログイン画面の色、ロゴ、日本語の文
-//   - oidc.json（アプリの名前と秘密の値）と signing-keys.json（トークンの署名の鍵）。すでにあれば変えない
+//   - oidc.json（アプリの名前と秘密の値）、signing-keys.json（トークンの署名の鍵）、viewer.pat（読むだけの権限）。すでにあれば変えない
 //
 // 使う環境変数: OIDC_ISSUER、OIDC_DIAL_ADDRESS（なくてもよい）、ZITADEL_TOKEN_FILE、CLIENTS、STATE_DIR。
 package main
@@ -127,6 +128,12 @@ func run(ctx context.Context) error {
 		return err
 	}
 	z := &zitadel{url: env["OIDC_ISSUER"], token: strings.TrimSpace(string(pat)), http: provider.HTTPClient()}
+	if err := z.removeDefaultAdmin(ctx); err != nil {
+		return fmt.Errorf("初めからある管理者の削除: %w", err)
+	}
+	if err := z.ensureViewer(ctx, filepath.Join(env["STATE_DIR"], "viewer.pat")); err != nil {
+		return fmt.Errorf("読むだけの権限: %w", err)
+	}
 	if err := z.registerApp(ctx, clients, filepath.Join(env["STATE_DIR"], "oidc.json")); err != nil {
 		return fmt.Errorf("アプリの登録: %w", err)
 	}
@@ -248,6 +255,9 @@ func (z *zitadel) sendOnce(ctx context.Context, method, path, contentType string
 const (
 	projects = "/zitadel.project.v2.ProjectService/"
 	apps     = "/zitadel.application.v2.ApplicationService/"
+	users    = "/zitadel.user.v2.UserService/"
+
+	administrators = "/zitadel.internal_permission.v2.InternalPermissionService/"
 )
 
 func (z *zitadel) registerApp(ctx context.Context, clients account.Clients, file string) error {
@@ -325,6 +335,88 @@ func (z *zitadel) registerApp(ctx context.Context, clients account.Clients, file
 	})
 }
 
+// organization は、利用者を入れている組織の番号を返す。
+func (z *zitadel) organization(ctx context.Context) (string, error) {
+	var me struct {
+		Org struct {
+			ID string `json:"id"`
+		} `json:"org"`
+	}
+	err := z.call(ctx, http.MethodGet, "/management/v1/orgs/me", nil, &me)
+	return me.Org.ID, err
+}
+
+// findUser は、名前が prefix で始まる利用者の番号を返す。いなければ空。
+func (z *zitadel) findUser(ctx context.Context, prefix string) (string, error) {
+	var list struct {
+		Result []struct {
+			ID string `json:"userId"`
+		} `json:"result"`
+	}
+	in := map[string]any{"queries": []any{map[string]any{"userNameQuery": map[string]string{"userName": prefix, "method": "TEXT_QUERY_METHOD_STARTS_WITH"}}}}
+	if err := z.call(ctx, http.MethodPost, users+"ListUsers", in, &list); err != nil || len(list.Result) == 0 {
+		return "", err
+	}
+	return list.Result[0].ID, nil
+}
+
+// removeDefaultAdmin は、ZITADEL が最初に作る管理者を消す。
+// 名前もパスワード（Password1!）も公開されていて、誰でもすべてのアカウントを乗っ取れてしまうため。
+func (z *zitadel) removeDefaultAdmin(ctx context.Context) error {
+	id, err := z.findUser(ctx, "zitadel-admin@zitadel.")
+	if err != nil || id == "" {
+		return err
+	}
+	err = z.call(ctx, http.MethodPost, users+"DeleteUser", map[string]string{"userId": id}, nil)
+	if e, ok := errors.AsType[*apiError](err); ok && e.status == http.StatusNotFound {
+		return nil // 消したことが、まだ一覧に反映されていない
+	}
+	return err
+}
+
+const viewer = "nakamise-identity"
+
+// ensureViewer は、パスワードを変えた人などを identity が知るための、読むだけの権限を用意する。
+func (z *zitadel) ensureViewer(ctx context.Context, file string) error {
+	id, err := z.findUser(ctx, viewer)
+	if err != nil {
+		return err
+	}
+	if id == "" {
+		// 基盤を作り直したときは、前の権限が使えないので置き換える。
+		if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		org, err := z.organization(ctx)
+		if err != nil {
+			return err
+		}
+		var created struct {
+			ID string `json:"id"`
+		}
+		in := map[string]any{"organizationId": org, "username": viewer, "machine": map[string]string{"name": viewer}}
+		if err := z.call(ctx, http.MethodPost, users+"CreateUser", in, &created); err != nil {
+			return err
+		}
+		id = created.ID
+	}
+	return writeOnce(file, func() ([]byte, error) {
+		in := map[string]any{"userId": id, "resource": map[string]bool{"instance": true}, "roles": []string{"IAM_OWNER_VIEWER"}}
+		err := z.call(ctx, http.MethodPost, administrators+"CreateAdministrator", in, nil)
+		if e, ok := errors.AsType[*apiError](err); err != nil && (!ok || e.status != http.StatusConflict) {
+			return nil, err
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		in = map[string]any{"userId": id, "expirationDate": "2099-01-01T00:00:00Z"}
+		if err := z.call(ctx, http.MethodPost, users+"AddPersonalAccessToken", in, &out); err != nil {
+			return nil, err
+		}
+		return []byte(out.Token), nil
+	})
+}
+
 func (z *zitadel) ensureProject(ctx context.Context) (string, error) {
 	var list struct {
 		Projects []struct {
@@ -340,18 +432,14 @@ func (z *zitadel) ensureProject(ctx context.Context) (string, error) {
 			return p.ID, nil
 		}
 	}
-	var org struct {
-		Org struct {
-			ID string `json:"id"`
-		} `json:"org"`
-	}
-	if err := z.call(ctx, http.MethodGet, "/management/v1/orgs/me", struct{}{}, &org); err != nil {
+	org, err := z.organization(ctx)
+	if err != nil {
 		return "", err
 	}
 	var created struct {
 		ID string `json:"projectId"`
 	}
-	err := z.call(ctx, http.MethodPost, projects+"CreateProject", map[string]string{"organizationId": org.Org.ID, "name": name}, &created)
+	err = z.call(ctx, http.MethodPost, projects+"CreateProject", map[string]string{"organizationId": org, "name": name}, &created)
 	return created.ID, err
 }
 
@@ -372,16 +460,12 @@ func (z *zitadel) translate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var me struct {
-		Org struct {
-			ID string `json:"id"`
-		} `json:"org"`
-	}
-	if err := z.call(ctx, http.MethodGet, "/management/v1/orgs/me", nil, &me); err != nil {
+	org, err := z.organization(ctx)
+	if err != nil {
 		return err
 	}
 	// 登録やパスワードの設定では組織の訳が使われ、ない言語は全体の訳を継がずに英語になる。両方に入れる。
-	for level, value := range map[string]any{"instance": true, "organizationId": me.Org.ID} {
+	for level, value := range map[string]any{"instance": true, "organizationId": org} {
 		in := map[string]any{level: value, "locale": "ja", "translations": t}
 		if err := z.call(ctx, http.MethodPut, "/v2/settings/hosted_login_translation", in, nil); err != nil {
 			return err

@@ -33,6 +33,8 @@ type Config struct {
 	DialAddress string
 	// CredentialsFile は、cmd/setup が書いた Credentials のファイル。
 	CredentialsFile string
+	// ViewerTokenFile は、cmd/setup が書いた、基盤を読むだけの権限のファイル。
+	ViewerTokenFile string
 }
 
 // Credentials は、ログイン基盤に登録したこのサービスの名前と秘密の値。
@@ -49,6 +51,8 @@ type Identity struct {
 	LoginName string
 	// MFA は、2つの要素（パスワードと認証アプリなど）か、パスキーで確かめたか。
 	MFA bool
+	// AuthTime は、パスワードなどで最後に確かめた時刻。ログイン画面に残っていたログインで入ると、前の時刻になる。
+	AuthTime time.Time
 }
 
 // Provider はログイン基盤。
@@ -209,6 +213,7 @@ func (p *Provider) Exchange(ctx context.Context, redirectURL, code, nonce, verif
 		Given         string   `json:"given_name"`
 		LoginName     string   `json:"preferred_username"`
 		Methods       []string `json:"amr"`
+		AuthTime      int64    `json:"auth_time"`
 	}
 	if err := id.Claims(&c); err != nil {
 		return Identity{}, fmt.Errorf("login: 利用者の情報: %w", err)
@@ -219,7 +224,7 @@ func (p *Provider) Exchange(ctx context.Context, redirectURL, code, nonce, verif
 	}
 	return Identity{
 		Subject: id.Subject, Email: strings.ToLower(c.Email), EmailVerified: c.EmailVerified, Name: name,
-		LoginName: c.LoginName, MFA: slices.Contains(c.Methods, "mfa"),
+		LoginName: c.LoginName, MFA: slices.Contains(c.Methods, "mfa"), AuthTime: time.Unix(c.AuthTime, 0),
 	}, nil
 }
 
